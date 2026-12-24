@@ -7,11 +7,13 @@
 #include <unordered_set>
 #include <vector>
 #include <cmath>
+#include <bitset>
 
 struct TsdfBlock {
     int bx, by, bz;
     float tsdf[512];
     float w[512];
+    std::bitset<512> observed;  // confirmed depth within one voxel of the centre
     uint8_t rgb[512 * 3];
     std::vector<float> pts;   // extracted surface: x,y,z,r,g,b per point (rgb 0..1)
     std::vector<float> confidence;
@@ -42,7 +44,6 @@ private:
     TsdfBlock& block(int64_t k, int bx, int by, int bz);
     static bool flying(const uint16_t* d, int w, int h, int u, int v);
     void extractBlock(TsdfBlock& b);
-    const TsdfBlock* neighbour(int bx, int by, int bz, int& i, int& j, int& l, int& idx) const;
     float voxel_, trunc_, maxW_, minW_, maxDepth_, blockSize_;
     std::unordered_map<int64_t, TsdfBlock> blocks_;
     std::unordered_set<int64_t> touched_;

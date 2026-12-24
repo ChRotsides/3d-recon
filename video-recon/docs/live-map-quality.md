@@ -62,13 +62,31 @@ space, or accumulate enough weight to become confirmed by themselves. They stay
 in the TSDF awaiting additional evidence. Invalid borders and depth discontinuities
 are excluded during both block allocation and voxel updates.
 
-The displayed and exported surface uses one existing, best-supported sample per
-10 cm spatial cell. It does not average across adjacent surfaces. If more than
-100,000 cells remain, all cells are coarsened together until they fit. Every occupied
-coarse region contributes; no arbitrary prefix of hash blocks is selected. This
-reduces output density, not the internal TSDF voxel resolution. Unsupported areas
-need another view before appearing in the confirmed cloud. Raw comparison mode
-remains an intentionally unfiltered diagnostic view.
+Live Scan extracts a surface between two sufficiently weighted voxels with
+opposite TSDF signs. At least one endpoint must have received a full-confidence
+depth measurement within one voxel of its centre. This avoids connecting carved
+free space to the back of a foreground object without nearby evidence. A later
+full-confidence update that pushes the fused distance beyond two voxels clears
+that endpoint's support. The mask costs 64 bytes per 8×8×8 block. One byte per
+input pixel caches confidence after edge rejection for the duration of fusion.
+
+The preview and PLY export start at the voxel size (3 cm by default) and select
+one best-supported sample per occupied cell. If the grid exceeds the point
+budget (100,000 for preview, 1,000,000 for export), sampling restarts at twice
+the cell size. The temporary grid holds at most one cell beyond that budget.
+This leaves the internal TSDF resolution unchanged. Raw comparison mode bypasses
+these checks.
+
+### Native regression check
+
+The Android native test `tsdf_quality_test` in `android/app/src/test/cpp`
+moves a virtual camera sideways in 5 cm increments for 24 frames past a panel
+at 2 m and a wall at 4 m. On the Linux host, the previous code produced 162
+points more than 1 cm from both planes. The revised code produced zero and
+retained all 1,632 panel and 5,346 wall samples by count. The test also checks
+planes crossing block boundaries on every axis at positive and negative world
+coordinates. These synthetic checks isolate fusion from pose and depth errors.
+They do not measure handheld accuracy or phone latency.
 
 ## Evidence
 

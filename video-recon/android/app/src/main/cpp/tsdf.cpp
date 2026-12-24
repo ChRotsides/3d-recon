@@ -44,11 +44,18 @@ VoxelHashTSDF::Stats VoxelHashTSDF::integrate(const uint16_t* depth, int w, int 
     for(int i=0;i<9;++i) if(!std::isfinite(R[i]) || std::abs(R[i])>1.01f) return reject(2);
     for(int i=0;i<3;++i) if(!std::isfinite(c[i]) || std::abs(c[i])+maxDepth_+trunc_>=32760*blockSize_) return reject(2);
     const float fx = K[0], fy = K[1], cx = K[2], cy = K[3], T = trunc_, V = voxel_, BS = blockSize_;
+    // A pixel can be hit by many voxels. Test its depth edges just once,
+    // with the identical validity mask for allocation, carving and fusion.
+    std::vector<uint8_t> support(w * h);
+    for (int v = 0; v < h; ++v) for (int u = 0; u < w; ++u) {
+        const int i = v * w + u;
+        if (depth[i] && depth[i] / 1000.f <= maxDepth_ && (!confidence || confidence[i]) &&
+            !flying(depth, w, h, u, v)) support[i] = confidence ? confidence[i] : 255;
+    }
     std::unordered_set<int64_t> band, carve; const float step = BS * 0.5f; const int phase = frames_ & 3;
     for (int v = 0; v < h; v += stride) for (int u = 0; u < w; u += stride) {
-        if (confidence && !confidence[v * w + u]) continue;
-        const float z = depth[v * w + u] / 1000.0f; if (z <= 0 || z > maxDepth_) continue;
-        if (flying(depth, w, h, u, v)) continue;
+        if (!support[v * w + u]) continue;
+        const float z = depth[v * w + u] / 1000.0f;
         const float dx = (u - cx) / fx, dy = (v - cy) / fy; const float n = std::sqrt(dx * dx + dy * dy + 1);
         const float rx = (R[0] * dx + R[1] * dy + R[2]) / n, ry = (R[3] * dx + R[4] * dy + R[5]) / n, rz = (R[6] * dx + R[7] * dy + R[8]) / n;
         const float r0 = std::max(0.05f, (z - T) * n), r1 = (z + T) * n;
@@ -56,7 +63,7 @@ VoxelHashTSDF::Stats VoxelHashTSDF::integrate(const uint16_t* depth, int w, int 
             const float px = c[0] + rx * r, py = c[1] + ry * r, pz = c[2] + rz * r;
             band.insert(key((int)std::floor(px / BS), (int)std::floor(py / BS), (int)std::floor(pz / BS)));
         }
-        if ((!confidence || confidence[v * w + u] == 255) && ((u / stride) + (v / stride)) % 2 == 0) for (float r = 0.1f; r < r0; r += BS) {
+        if (support[v * w + u] == 255 && ((u / stride) + (v / stride)) % 2 == 0) for (float r = 0.1f; r < r0; r += BS) {
             const float px = c[0] + rx * r, py = c[1] + ry * r, pz = c[2] + rz * r;
             const int64_t k = key((int)std::floor(px / BS), (int)std::floor(py / BS), (int)std::floor(pz / BS));
             if (blocks_.count(k)) carve.insert(k);
@@ -79,10 +86,10 @@ VoxelHashTSDF::Stats VoxelHashTSDF::integrate(const uint16_t* depth, int w, int 
             const float zc = R[2] * px + R[5] * py + R[8] * pz; if (zc <= 0.05f) continue;
             const float xc = R[0] * px + R[3] * py + R[6] * pz, yc = R[1] * px + R[4] * py + R[7] * pz;
             const int u = (int)std::lround(fx * xc / zc + cx), v = (int)std::lround(fy * yc / zc + cy); if (u < 0 || v < 0 || u >= w || v >= h) continue;
-            const float d = depth[v * w + u] / 1000.0f; if (d <= 0 || d > maxDepth_) continue;
-            if (flying(depth, w, h, u, v)) continue;
-            const float weight = confidence ? confidence[v * w + u] / 255.f : 1.f;
-            if (weight <= 0) continue;
+            const int pixel = v * w + u;
+            if (!support[pixel]) continue;
+            const float d = depth[pixel] / 1000.0f;
+            const float weight = support[pixel] / 255.f;
             const float sdf = d - zc; if (sdf < -T) continue;
             const float wo = b.w[idx];
             // Provisional measurements cannot alter confirmed surfaces or promote themselves
@@ -91,6 +98,12 @@ VoxelHashTSDF::Stats VoxelHashTSDF::integrate(const uint16_t* depth, int w, int 
             const float t = sdf > T ? 1.0f : sdf / T;
             const float wn = std::min(weight < .99f ? minW_ * .5f : maxW_, wo + weight);
             b.tsdf[idx] = (b.tsdf[idx] * wo + t * weight) / (wo + weight); b.w[idx] = wn; changed = true;
+            // Only independent views establish direct surface support.
+            // Keep this separate from colour (black and uncoloured scans are valid).
+            if (weight == 1.f) {
+                if (std::fabs(sdf) <= V) b.observed.set(idx);
+                else if (std::fabs(b.tsdf[idx]) * T > 2.f * V) b.observed.reset(idx);
+            }
             if (rgb && std::fabs(sdf) < T * 0.5f) {
                 const int ru = std::min(rw - 1, (int)std::lround(u * (float)rw / w)), rv = std::min(rh - 1, (int)std::lround(v * (float)rh / h)); const int q = 4 * (rv * rw + ru), o = idx * 3;
                 for (int ch = 0; ch < 3; ch++) b.rgb[o + ch] = (uint8_t)((b.rgb[o + ch] * wo + rgb[q + ch] * weight) / (wo + weight));
@@ -109,21 +122,30 @@ VoxelHashTSDF::Stats VoxelHashTSDF::integrate(const uint16_t* depth, int w, int 
     return st;
 }
 
-const TsdfBlock* VoxelHashTSDF::neighbour(int bx, int by, int bz, int& i, int& j, int& l, int& idx) const {
-    if (i >= 8) { bx++; i = 0; } if (j >= 8) { by++; j = 0; } if (l >= 8) { bz++; l = 0; }
-    auto it = blocks_.find(key(bx, by, bz)); if (it == blocks_.end()) return nullptr; idx = (i * 8 + j) * 8 + l; return &it->second;
-}
-
 void VoxelHashTSDF::extractBlock(TsdfBlock& b) {
     const float V = voxel_, BS = blockSize_; b.pts.clear(); b.confidence.clear();
+    // Cache the three positive neighbours once per block. Interior
+    // crossings are contiguous array lookups, including for negative blocks.
+    const TsdfBlock* adjacent[3];
+    for (int ax = 0; ax < 3; ++ax) {
+        const auto it = blocks_.find(key(b.bx + (ax == 0), b.by + (ax == 1), b.bz + (ax == 2)));
+        adjacent[ax] = it == blocks_.end() ? nullptr : &it->second;
+    }
+    constexpr int offset[3] = {64, 8, 1};
     const float ox = b.bx * BS + V / 2, oy = b.by * BS + V / 2, oz = b.bz * BS + V / 2;
     for (int i = 0, idx = 0; i < 8; i++) for (int j = 0; j < 8; j++) for (int l = 0; l < 8; l++, idx++) {
         const float w0 = b.w[idx]; if (w0 < minW_) continue; const float t0 = b.tsdf[idx];
         for (int ax = 0; ax < 3; ax++) {
-            int ni = i + (ax == 0), nj = j + (ax == 1), nl = l + (ax == 2), idx1 = 0;
-            const TsdfBlock* nb = neighbour(b.bx, b.by, b.bz, ni, nj, nl, idx1); if (!nb) continue;
-            if (nb->w[idx1] < minW_) continue; const float t1 = nb->tsdf[idx1];
+            const bool boundary = (ax == 0 ? i : ax == 1 ? j : l) == 7;
+            const TsdfBlock* nb = boundary ? adjacent[ax] : &b;
+            if (!nb) continue;
+            const int idx1 = idx + (boundary ? -7 : 1) * offset[ax];
+            if (nb->w[idx1] < minW_) continue;
+            const float t1 = nb->tsdf[idx1];
             if ((t0 < 0) == (t1 < 0) || std::fabs(t0 - t1) < 1e-6f) continue;
+            // Free space and the back of an occluder can have opposite
+            // signs, even when neither ray observed a surface on this edge.
+            if (!b.observed[idx] && !nb->observed[idx1]) continue;
             const float a = t0 / (t0 - t1);
             b.confidence.push_back(std::min(w0, nb->w[idx1]));
             b.pts.push_back(ox + i * V + (ax == 0 ? a * V : 0)); b.pts.push_back(oy + j * V + (ax == 1 ? a * V : 0)); b.pts.push_back(oz + l * V + (ax == 2 ? a * V : 0));
@@ -153,9 +175,14 @@ size_t VoxelHashTSDF::surface(std::vector<float>& out, size_t maxPoints) const {
                 Cell key{int64_t(std::floor((b.pts[i]-origin[0])/cell)),int64_t(std::floor((b.pts[i+1]-origin[1])/cell)),int64_t(std::floor((b.pts[i+2]-origin[2])/cell))};
                 Sample s; std::copy_n(b.pts.data()+i,6,s.point.begin()); s.confidence=b.confidence[i/6];
                 auto it=grid.find(key);
-                if(it==grid.end()) grid.emplace(key,s);
-                else if(s.confidence>it->second.confidence || (s.confidence==it->second.confidence && s.point<it->second.point)) it->second=s;
+                if(it==grid.end()) {
+                    grid.emplace(key,s);
+                    // Occupancy can only grow during this pass. Stop allocating
+                    // as soon as we know a coarser pass is necessary.
+                    if (grid.size() > maxPoints) break;
+                } else if(s.confidence>it->second.confidence || (s.confidence==it->second.confidence && s.point<it->second.point)) it->second=s;
             }
+            if (grid.size() > maxPoints) break;
         }
         if(grid.size()<=maxPoints) break;
     }

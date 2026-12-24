@@ -56,6 +56,40 @@ data class CameraCalibration(val camera: PinholeCamera, val model: Model,
     enum class Model { RADTAN, EQUIDISTANT }
     init { require(listOf(d0, d1, d2, d3).all { it.isFinite() }) }
 
+    private inline fun distort(x: Double, y: Double, consume: (Double, Double) -> Unit) {
+        val r2 = x * x + y * y
+        val xd: Double; val yd: Double
+        if (model == Model.RADTAN) {
+            val radial = 1 + d0 * r2 + d1 * r2 * r2
+            xd = x * radial + 2 * d2 * x * y + d3 * (r2 + 2 * x * x)
+            yd = y * radial + d2 * (r2 + 2 * y * y) + 2 * d3 * x * y
+        } else {
+            val r = sqrt(r2); val theta = atan(r); val t2 = theta * theta
+            val scale = if (r < 1e-12) 1.0 else theta * (1 + t2 * (d0 + t2 * (d1 + t2 * (d2 + t2 * d3)))) / r
+            xd = x * scale; yd = y * scale
+        }
+        consume(xd, yd)
+    }
+
+    /** Invert the same model for a small number of detector pixels. Reject
+     * unconverged edge rays instead of using an approximate depth association. */
+    fun normalizedRay(u: Float, v: Float): Pair<Double, Double>? {
+        if (!u.isFinite() || !v.isFinite() || u < 0 || v < 0 || u >= camera.width || v >= camera.height) return null
+        val tx = (u - camera.cx) / camera.fx
+        val ty = (v - camera.cy) / camera.fy
+        var x = tx
+        var y = ty
+        repeat(15) {
+            distort(x, y) { xd, yd ->
+                if (kotlin.math.abs(xd - tx) * camera.fx < .05 &&
+                    kotlin.math.abs(yd - ty) * camera.fy < .05) return x to y
+                x += tx - xd
+                y += ty - yd
+            }
+        }
+        return null
+    }
+
     /** Inverse image mapping: a ray in the target pinhole image -> distorted source pixel.
      * Camera axes are unchanged, so the associated pose needs no extra rotation.
      */
@@ -65,18 +99,9 @@ data class CameraCalibration(val camera: PinholeCamera, val model: Model,
         val out = ByteArray(width * height * 4)
         for (v in 0 until height) for (u in 0 until width) {
             val x = (u - target.cx) / target.fx; val y = (v - target.cy) / target.fy
-            val r2 = x * x + y * y
-            val xd: Double; val yd: Double
-            if (model == Model.RADTAN) {
-                val radial = 1 + d0 * r2 + d1 * r2 * r2
-                xd = x * radial + 2 * d2 * x * y + d3 * (r2 + 2 * x * x)
-                yd = y * radial + d2 * (r2 + 2 * y * y) + 2 * d3 * x * y
-            } else {
-                val r = sqrt(r2); val theta = atan(r); val t2 = theta * theta
-                val scale = if (r < 1e-12) 1.0 else theta * (1 + t2 * (d0 + t2 * (d1 + t2 * (d2 + t2 * d3)))) / r
-                xd = x * scale; yd = y * scale
+            distort(x, y) { xd, yd ->
+                sampleRgba(rgba, sw, sh, source.fx * xd + source.cx, source.fy * yd + source.cy, out, 4 * (v * width + u))
             }
-            sampleRgba(rgba, sw, sh, source.fx * xd + source.cx, source.fy * yd + source.cy, out, 4 * (v * width + u))
         }
         return RectifiedFrame(target, out)
     }

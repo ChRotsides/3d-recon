@@ -27,12 +27,14 @@
     const bool observable = solved && initializationHasParallax(_db, clones, params, parallaxPixels);
     if (observable && candidate->value().allFinite() && std::isfinite(candidate_time) &&
         candidate_covariance.rows()==15 && candidate_covariance.cols()==15 && candidate_covariance.allFinite() &&
+        // Match the handheld fusion limits before committing the solver state.
+        candidate->vel().norm()<=3.0 && candidate_covariance.block(3,3,3,3).diagonal().maxCoeff()<=.75*.75 &&
         candidate_covariance.diagonal().minCoeff()>=0 && candidate_order.size()==1 && candidate_order[0]==candidate) {
       Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eigen(candidate_covariance);
       if(eigen.info()==Eigen::Success && eigen.eigenvalues().minCoeff()>=-1e-10) {
         t_imu->set_value(candidate->value()); t_imu->set_fej(candidate->fej());
         covariance=candidate_covariance; order={t_imu}; timestamp=candidate_time;
-        __android_log_print(ANDROID_LOG_INFO,"livescan","dynamic initialization accepted: solve=%.3fs state_t=%.6f speed=%.4f",seconds,timestamp,t_imu->vel().norm());
+        __android_log_print(ANDROID_LOG_INFO,"livescan","dynamic initialization accepted: solve=%.3fs state_t=%.6f speed=%.4f parallax_px=%.2f",seconds,timestamp,t_imu->vel().norm(),parallaxPixels);
         PRINT_INFO("[handheld-init]: dynamic accepted solve=%.3fs speed=%.4f bg=%.6f %.6f %.6f\n",
             seconds,t_imu->vel().norm(),t_imu->bias_g()(0),t_imu->bias_g()(1),t_imu->bias_g()(2));
         return true;

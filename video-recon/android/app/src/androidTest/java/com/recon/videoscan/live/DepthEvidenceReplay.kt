@@ -14,7 +14,8 @@ object DepthEvidenceReplay {
     internal data class Frame(val t: Double, val generation: Long, val revision: Long,
         val fused: Boolean, val w: Int, val h: Int, val pose: FloatArray, val k: FloatArray,
         val landmarks: FloatArray, val prediction: FloatArray, val depth: ShortArray,
-        val confidence: ByteArray, val rgba: ByteArray)
+        val confidence: ByteArray, val rgba: ByteArray,
+        val sourceK: DoubleArray, val gray: ByteArray)
 
     internal fun read(file: File): Frame = DataInputStream(GZIPInputStream(file.inputStream().buffered()).buffered(64 * 1024)).use { input ->
         check(input.readInt() == 0x44505448 && input.readInt() == 1)
@@ -25,12 +26,12 @@ object DepthEvidenceReplay {
         check(input.readUTF().endsWith(":RELATIVE_INVERSE")); input.readUTF()
         val fused = input.readBoolean(); val w = input.readInt(); val h = input.readInt()
         input.readInt(); input.readInt()
-        val pose = floats(); val k = floats(); repeat(length()) { input.readDouble() }
+        val pose = floats(); val k = floats(); val sourceK = DoubleArray(length()) { input.readDouble() }
         val landmarks = floats(); val prediction = floats()
         val depth = ShortArray(length()) { input.readShort() }
-        val confidence = bytes(); val rgba = bytes(); bytes()
+        val confidence = bytes(); val rgba = bytes(); val gray = bytes()
         check(input.read() == -1)
-        Frame(t,generation,revision,fused,w,h,pose,k,landmarks,prediction,depth,confidence,rgba)
+        Frame(t,generation,revision,fused,w,h,pose,k,landmarks,prediction,depth,confidence,rgba,sourceK,gray)
     }
     private fun rotation(q: FloatArray): FloatArray {
         val x=q[3]; val y=q[4]; val z=q[5]; val w=q[6]
@@ -91,7 +92,7 @@ object DepthEvidenceReplay {
         check(times.sorted()[times.size/2] < 1200) { "too slow for live use: $modelFile inferenceMs=$times" }
         return "PASS: foreground $modelFile inferenceMs=$times"
     }
-    fun run(context: Context, relativeDirectory: String, modelFile: String? = null): String {
+    fun run(context: Context, relativeDirectory: String, modelFile: String? = null, checkViews: Boolean = false): String {
         val root = context.getExternalFilesDir(null)!!.canonicalFile
         val directory = File(root, relativeDirectory).canonicalFile
         check(directory.path.startsWith(root.path + File.separator) && directory.isDirectory)
@@ -101,8 +102,13 @@ object DepthEvidenceReplay {
         val config = File(root,"vio/estimator_config.yaml").absolutePath
         var baseline = 0L; var updated = 0L
         var runner: DepthRunner? = null
+        var detector: XFeatRunner? = null
+        var views = 0
+        var maxAssociations = 0
+        var firstView = -1
         val inferenceTimes = ArrayList<Long>()
         try {
+            if (checkViews) detector = XFeatRunner(File(root,"models/" + XFeatRunner.MODEL_FILE))
             if (modelFile != null) {
                 runner = DepthRunner(File(root,"models"),modelFile,includeExperimental=true,
                     cacheDir=context.noBackupFilesDir,nativeLibDir=context.applicationInfo.nativeLibraryDir)
@@ -164,6 +170,16 @@ object DepthEvidenceReplay {
                 maxQualityMs = maxOf(maxQualityMs,SystemClock.elapsedRealtime()-started)
                 val stats = Native.tsdfIntegrate(updated,mm,f.w,f.h,f.k,r,c,f.rgba,f.w,f.h,2,confidence)
                 check(stats[5] == 0f) { "fusion rejected captured geometry" }
+                if (supported >= 20 && detector != null) {
+                    val calibration = CameraCalibration.fromNative(f.sourceK)
+                    val detection = detector.detect(f.gray, calibration.camera.width, calibration.camera.height, true)
+                    val candidates = ReferenceDepth(mm,confidence,f.w,f.h,f.k,r,c).sample(detection.candidates,calibration)
+                    maxAssociations = maxOf(maxAssociations, candidates.size / 3)
+                    val map = Native.mapFrame(updated, f.t, true, true, f.pose.copyOf(), candidates,
+                        candidates.size / 3, detection.candidates, detection.descriptorMap, false, f.sourceK)
+                    views = map[1].toInt()
+                    if (views > 0 && firstView == -1) firstView = frameIndex
+                }
                 quality.remember(mm,f.w,f.h,f.k,r,c,f.t,confidence); calibrated++
                 val points = Native.tsdfSurface(updated,100000).size / 6
                 if (points > priorPoints && priorPoints > 0) growthFrames++
@@ -176,7 +192,9 @@ object DepthEvidenceReplay {
                 val sorted=errors.sorted()
                 return "n=${sorted.size} median=${sorted[sorted.size/2]} p90=${sorted[(sorted.size-1)*9/10]}"
             }
-            val geometry = "later-frame anchor relative error: baseline ${summary(baselineErrors)}; updated ${summary(geometryErrors)}; " +
+            val viewReport = if (checkViews) "depth references=$views firstIndex=$firstView maxAssociations=$maxAssociations " else ""
+            check(!checkViews || views > 0) { viewReport }
+            val geometry = viewReport + "later-frame anchor relative error: baseline ${summary(baselineErrors)}; updated ${summary(geometryErrors)}; " +
                 "model=${modelFile ?: "captured"}; inferenceMs=$inferenceTimes"
             // Allows paired comparisons on exactly the same frame/landmark
             // samples. Comparing aggregate errors alone confounds map coverage.
@@ -195,6 +213,7 @@ object DepthEvidenceReplay {
                 "visible points $oldPoints -> $newPoints; maximum calibration/confirmation ${maxQualityMs}ms; $geometry. " +
                 "Saved-frame replay, not a new physical scan."
         } finally {
+            detector?.close()
             runner?.close()
             if (baseline != 0L) Native.destroy(baseline)
             if (updated != 0L) Native.destroy(updated)

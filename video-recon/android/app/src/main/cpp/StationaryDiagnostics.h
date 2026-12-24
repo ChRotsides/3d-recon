@@ -23,9 +23,21 @@ inline bool startupMotion(const std::vector<ov_core::ImuData> &older,
     if(check.accepted) { startupBias=check.bias; startupBiasVariance=check.biasVariance; }
     return check.accepted;
 }
+// Scoped to a single synchronous camera update. A missing image or
+// timestamp mismatch must never carry evidence into another frame.
+inline thread_local double fixedImageTime = NAN;
 inline bool stationaryEvidence(double cameraTime, double imuTime) {
     if (!detector) return false;
-    const auto evidence = detector->evaluate(cameraTime, imuTime);
+    auto evidence = detector->evaluate(cameraTime, imuTime);
+    // Only replace missing feature history. A measured motion trend, an
+    // image excursion, a sensor gap or a failed inertial check still vetoes.
+    if (cameraTime == fixedImageTime && ((evidence.rejection == 4 &&
+        evidence.trend < 1.0 && evidence.trendP75 < 1.8) ||
+        ((evidence.rejection == 16 || evidence.rejection == 20) && std::isinf(evidence.trend))) && evidence.shortMotion < .65 && evidence.longMotion < .85 &&
+        evidence.gyroRms < .008 && evidence.gyroMean < .004 && evidence.accelStd < .08) {
+        evidence.stationary = evidence.velocityStationary = true;
+        evidence.rejection = 0;
+    }
     auto &d = current.stationaryDetails;
     d[14] = evidence.stationary; d[15] = 0;
     d[16] = evidence.longMotion; d[17] = evidence.shortMotion;

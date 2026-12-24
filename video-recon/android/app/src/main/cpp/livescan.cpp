@@ -14,6 +14,7 @@
 #include "state/StateHelper.h"
 #include "VioDiagnostics.h"
 #include "StationaryDiagnostics.h"
+#include "StillImageCheck.h"
 #include "XFeatBridge.h"
 #include "MapRelocalizer.h"
 #include "cam/CamRadtan.h"
@@ -29,6 +30,7 @@ namespace {
 struct Live {
     std::shared_ptr<VioManager> vio; std::mutex vioMutex;
     StationaryDetector stationaryDetector;
+    StillImageCheck stillImage;
     StartupMotionCheck::Prior startupPrior;
     std::vector<double> featureSamples;
     live_xfeat::Store xfeat;
@@ -257,7 +259,9 @@ extern "C" JNIEXPORT jint JNICALL Java_com_recon_videoscan_live_Native_feedImage
     live_diagnostics::detector = &live->stationaryDetector;
     live_diagnostics::startupPrior = live->startupPrior;
     live_xfeat::FeedScope xfeatScope(&live->xfeat);
+    live_diagnostics::fixedImageTime = live->stillImage.update(t, cam.images[0]) ? t : NAN;
     live->vio->feed_measurement_camera(cam);
+    live_diagnostics::fixedImageTime = NAN;
     auto state = live->vio->get_state();
     const auto &d = live_diagnostics::current;
     diagnosticOut[1] = state->_timestamp;
@@ -344,6 +348,8 @@ extern "C" JNIEXPORT jint JNICALL Java_com_recon_videoscan_live_Native_feedImage
              d.msckfAttempted+d.slamAttempted,d.stationaryDetails[47]);
         const auto xs = live->xfeat.stats();
         LOGI("xfeat submitted=%zu consumed=%zu selected_total=%zu selected_last=%zu", xs.submitted, xs.consumed, xs.selected, xs.lastSelected);
+        LOGI("fixed patches tight=%d close=%d total=%d regions=%d",live->stillImage.lastTight,
+             live->stillImage.lastClose,live->stillImage.count(),live->stillImage.lastRegions);
         LOGI("stationary evidence=%.0f velocity_evidence=%.0f correction=%.0f trend=%.3f gyro_mean=%.5f reject=%.0f msckf_reject=[%.0f,%.0f,%.0f,%.0f]",
              d.stationaryDetails[14],d.stationaryDetails[28],d.stationaryDetails[15],d.stationaryDetails[25],d.stationaryDetails[27],
              d.stationaryDetails[39],d.stationaryDetails[33],d.stationaryDetails[34],d.stationaryDetails[35],d.stationaryDetails[36]);

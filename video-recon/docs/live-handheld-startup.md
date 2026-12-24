@@ -13,8 +13,8 @@ tracking-health gates or cloud-preserving recovery.
   0.5 seconds and two threads. This optimizer limit does **not** bound all
   preintegration, linear initialization, covariance recovery or camera startup.
 - Request 120 startup features. Keep calibration fixed during initialization.
-  The existing 10-degree accumulated rotation prerequisite remains: the intended
-  action is a gentle sideways movement and turn, not a supported stationary hold.
+  The shipped configuration uses three degrees of accumulated rotation.
+  Step sideways and turn gently toward a textured object.
 - Quiet observations may still use the validated static initializer. If that
   path cannot accept ordinary hand motion, try the joint dynamic solver instead.
 - Dynamic attempts use a temporary IMU state. Only finite state, finite positive
@@ -24,8 +24,10 @@ tracking-health gates or cloud-preserving recovery.
 - A converged pure-rotation fixture exposed that an initialized IMU is not
   necessarily a useful scan start. Moving initialization also requires at least
   24 tracks spanning 0.8 seconds and median rotation-compensated displacement of
-  1.5 pixels (normalized to image width 960). This is an observability heuristic,
-  not a calibrated guarantee of scale accuracy and not a stationary correction.
+  eight pixels at a normalized image width of 960. The candidate must also
+  pass the handheld speed and per-axis position uncertainty limits of 3 m/s
+  and 0.75 m. These checks reduce premature starts. They cannot establish
+  metric accuracy and may delay startup in a distant or low-texture scene.
 - The first-reliable-pose wall time is logged separately from solver time.
   The UI removes “Support phone”, shows handheld guidance for at most five
   seconds, then explicitly reports that tracking is not ready if necessary.
@@ -33,6 +35,58 @@ tracking-health gates or cloud-preserving recovery.
   This is truthful deadline reporting, **not a guarantee of tracking in five
   seconds for every scene/motion**. Darkness, occlusion, lack of translational
   information and poor calibration can prevent initialization.
+
+## Holding the phone still
+
+In five quiet intervals the tracker saw 117 to 119 features per frame
+(medians) but only 12 to 17 retained their identity across the long
+window. The spatial trend was often unavailable. A failed rest check let
+position uncertainty grow until Live Scan restarted.
+
+`StillImageCheck` compares the same image patches to a fixed frame for
+at least 1.5 seconds. It keeps up to 48 strong corners. At least 32 must
+agree across at least four regions.
+Half of all patches must be within 0.35 pixels and three quarters within
+0.65 pixels at 960 px width. Dropped matches count against the fractions.
+A failed comparison never certifies rest. A brief dropout of up to 200 ms
+can preserve the fixed image if half the patches still agree. A valid hold
+requires at least eight successful comparisons, including the current one,
+and a success rate of at least 75%. Gaps invalidate the comparison.
+The check can substitute for
+missing trend or coverage evidence only with low measured displacement and stricter
+inertial limits. A finite opposing trend, image excursion or failed IMU
+check still prevents the correction. The existing EKF measurement and
+innovation checks remain in place. Rest does not add depth anchors.
+
+## Live Scan 0.8 validation
+
+For 447 moving pairs from handheld diagnostics, the median image residual
+after gyro compensation was 2.30 px at zero delay and 1.37 px at +18 ms.
+The latter improved 79% of pairs. Scene translation also contributes to this
+residual. The app computes the delay per frame from capture metadata.
+
+The host replay compared the previous build with the corrected clock and
+stronger moving-start checks. The two 450-frame recordings have exposure
+times but lack rolling shutter skew. These runs assume 15,912,299 ns based
+on the same handset's live camera logs. Reproduce the corrected timing with
+`python tools/replay_live_recording.py RECORDING OUTPUT.csv --max-frames 450 --rolling-skew-ns 15912299`
+from this directory's parent after building `live_recording_replay`.
+Omit the skew option for legacy timestamps.
+
+| Recording | First initialized frame (s) | Accepted updates | Peak position sigma (m) | Peak speed (m/s) |
+| --- | ---: | ---: | ---: | ---: |
+| A, previous | 2.63 | 12,647 | 0.110 | 0.586 |
+| A, updated | 2.63 | 12,123 | 0.108 | 0.596 |
+| B, previous | 2.70 | 1,576 | 1.744 | 3.197 |
+| B, timing only | 3.00 | 847 | 1.222 | 4.554 |
+| B, updated | 8.63 | 5,458 | 0.078 | 0.581 |
+
+In B, the extra wait excluded an early solution with roughly two pixels of
+rotation-compensated displacement. A third recording never initialized with
+either build. Two repeated or non-increasing frame times were omitted in the
+updated replay of that recording. The estimates describe filter behaviour.
+There is no surveyed trajectory, and offline replay omits Android scheduling
+and automatic restarts. More accepted updates alone cannot prove accuracy.
 
 ## Build dependencies
 

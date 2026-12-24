@@ -12,8 +12,8 @@ android {
         // MediaRecorder(Context) and the Camera2 keys used here are API 31+.
         minSdk = 31
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.7-live-npu"
+        versionCode = 8
+        versionName = "0.8-live-walk"
         testInstrumentationRunner = "com.recon.videoscan.live.RecoveryInstrumentation"
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake {

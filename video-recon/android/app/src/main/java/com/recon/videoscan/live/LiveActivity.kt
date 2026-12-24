@@ -89,7 +89,8 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
     // Native corners replenish tracking on every eligible frame.
     private val xfeatThread = HandlerThread("xfeat").apply { start() }; private val xfeatHandler = Handler(xfeatThread.looper)
     private data class DescriptorFrame(val image: FrameData, val localPose: FloatArray,
-        val landmarks: FloatArray, val calibration: DoubleArray, val permit: TrackingHealth.Permit)
+        val landmarks: FloatArray, val calibration: DoubleArray, val permit: TrackingHealth.Permit,
+        val depthReference: ReferenceDepth? = null)
     private val stagedFrames = FrameMailbox<DescriptorFrame>()
     private val sensorThread = HandlerThread("imu").apply { start() }; private val sensorHandler = Handler(sensorThread.looper)
     private val streamSize = Size(960, 540)
@@ -129,8 +130,8 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
     private val ui = Handler(Looper.getMainLooper())
     private val ticker = object : Runnable { override fun run() { updateStatus(); ui.postDelayed(this, 300) } }
 
-    class FrameData(val t: Double, val w: Int, val h: Int, val gray: ByteArray, val rgba: ByteArray, val rw: Int, val rh: Int, val generation: Long) {
-    }
+    data class FrameData(val t: Double, val w: Int, val h: Int, val gray: ByteArray,
+        val rgba: ByteArray, val rw: Int, val rh: Int, val generation: Long)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -257,16 +258,27 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
         vioHandler.post {
             sessionGate.write {
                 if (!active || next != generation.get()) return@write
+                // An estimator restart cannot relocalize a cloud without even
+                // one reference. Archive that cloud before changing coordinates.
+                val references = if (recovering && handle != 0L)
+                    Native.mapFrame(handle, 0.0, false, false, FloatArray(7), FloatArray(0), 0, null, null)[1].toInt()
+                    else 0
+                val retain = recovering && shouldRetainMap(references, tsdfStats[4].toInt(), rawCloud.size / 6)
                 // Holding the write gate drains old depth work. Save BEFORE
                 // destruction; on failure retain the old native map and viewer.
-                if (handle != 0L && !recovering) {
+                if (handle != 0L && !retain) {
                     try {
                         val store = CloudSegmentStore(File(getExternalFilesDir(null)!!, "segments"))
                         val saved = store.save { file ->
                             if (rawCloud.isNotEmpty()) CloudSegmentStore.writeRaw(file, rawCloud)
                             else Native.archiveSurface(handle, file.absolutePath)
                         }
-                        recoveryNotice = if (saved != null) "Saved ${saved.name}; new segment is separate" else if (recovering) "Restarting tracking; no cloud points to save" else ""
+                        if (recovering && saved == null) error("Could not export confirmed points")
+                        recoveryNotice = when {
+                            saved == null -> ""
+                            recovering -> "Tracking lost. Scan saved. Starting a separate segment."
+                            else -> "Saved ${saved.name}; new segment is separate"
+                        }
                         if (saved != null) Log.i("livescan", "cloud segment saved: ${saved.absolutePath}")
                     } catch (e: Exception) {
                         timingError = "Cloud save failed; old map retained. Free storage and press RESET: ${e.message}"
@@ -275,7 +287,7 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
                     }
                 }
                 timingError = null
-                if (!recovering) {
+                if (!retain) {
                     depthEvidence?.close(); depthEvidence = null
                     val root = File(getExternalFilesDir(null)!!, "depth-evidence")
                     if (root.walkTopDown().filter { it.isFile }.sumOf { it.length() } < 1024L * 1024 * 1024)
@@ -299,12 +311,13 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
                 val biasPrior = warmStart.prior(SystemClock.elapsedRealtimeNanos() * 1e-9)
                 val replacement = Native.init(File(getExternalFilesDir(null)!!, "vio/estimator_config.yaml").absolutePath, biasPrior)
                 if (replacement == 0L) { timingError = "VIO configuration failed; previous map retained"; return@write }
-                if (recovering && handle != 0L) Native.retainMap(handle, replacement)
+                if (retain && handle != 0L) Native.retainMap(handle, replacement)
                 if (handle != 0L) Native.destroy(handle)
                 handle = replacement
                 mapAligned = Native.mapFrame(handle, 0.0, false, false, FloatArray(7), FloatArray(0), 0, null, null)[0] == 1.0
-                if (recovering && mapAligned) recoveryNotice = "Restarted before the first map; building a new reference"
+                if (retain && mapAligned) recoveryNotice = "Restarted before the first map; building a new reference"
                 mapRevision.incrementAndGet(); lastDescriptorAt = Double.NEGATIVE_INFINITY
+                referenceCount = if (retain) references else 0
                 depthQuality.reset()
                 Log.i("livescan", "${if (recovering) "automatic recovery" else "session start"}: generation=$next warm_bias=${biasPrior.isNotEmpty()}")
                 nativeGeneration = next; lastFedImu = Double.NEGATIVE_INFINITY; imuCount = 0
@@ -438,8 +451,16 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
         val cameraEpoch = cameraGeneration.incrementAndGet()
         val captureReader = ImageReader.newInstance(captureSize.width, captureSize.height, ImageFormat.YUV_420_888, 3)
         reader = captureReader
+        // Pair in either callback order without holding an ImageReader buffer.
+        val clock = ExposureClock<FrameData> { image, centre ->
+            if (active && cameraEpoch == cameraGeneration.get() && image.generation == generation.get()) {
+                val timed = image.copy(t = centre * 1e-9)
+                inputs.addFrame(timed.t, timed)
+                scheduleVio()
+            }
+        }
         captureReader.setOnImageAvailableListener({ r -> synchronized(cameraLock) {
-            if (active && cameraEpoch == cameraGeneration.get()) r.acquireLatestImage()?.let { img -> onFrame(img) }
+            if (active && cameraEpoch == cameraGeneration.get()) r.acquireLatestImage()?.let { img -> onFrame(img, clock) }
         } }, camHandler)
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         mgr.openCamera(id, object : CameraDevice.StateCallback() {
@@ -462,6 +483,9 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
                             private var loggedAt = 0L
                             override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
                                 val timestamp = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                                if (!active || cameraEpoch != cameraGeneration.get()) return
+                                clock.result(timestamp, result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
+                                    result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW))
                                 if (timestamp - loggedAt < 1_000_000_000L) return
                                 loggedAt = timestamp
                                 Log.i("livescan", "camera t=$timestamp exposure_ns=${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)} frame_ns=${result.get(CaptureResult.SENSOR_FRAME_DURATION)} rolling_skew_ns=${result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW)} fps=$fpsRange")
@@ -482,7 +506,7 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
         }, camHandler)
     }
 
-    private fun onFrame(img: Image) {
+    private fun onFrame(img: Image, clock: ExposureClock<FrameData>) {
         if (!active) { img.close(); return }
         val captureStart = System.nanoTime()
         try {
@@ -517,7 +541,7 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
                 rgba[o] = (Y + 1.402f * V).toInt().coerceIn(0, 255).toByte(); rgba[o + 1] = (Y - 0.344f * U - 0.714f * V).toInt().coerceIn(0, 255).toByte(); rgba[o + 2] = (Y + 1.772f * U).toInt().coerceIn(0, 255).toByte(); rgba[o + 3] = -1 } }
         if (!active || frameGeneration != generation.get()) return
         val fd = FrameData(t, w, h, gray, rgba, dw, dh, frameGeneration); frames++
-        inputs.addFrame(fd.t, fd); scheduleVio()
+        clock.image(img.timestamp, fd)
         captureMsAvg = 0.9 * captureMsAvg + 0.1 * (System.nanoTime() - captureStart) / 1e6
         if (frames % 120 == 0) Log.i("livescan", "capture preprocessing=${"%.1f".format(captureMsAvg)}ms vio=${"%.1f".format(vioMsAvg)}ms camera=${"%.1f".format(cameraIntervalMsAvg)}ms decimation=$vioDecimation skipped=$skippedFrames dropped=${inputs.droppedFrames}")
         } catch (e: Exception) {
@@ -526,10 +550,20 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun requestDescriptors(fd: FrameData, pose: FloatArray, lm: FloatArray, calibration: DoubleArray) {
-        if (xfeat == null || fd.t - lastDescriptorAt < if (mapAligned) 1.0 else 0.4) return
+        // Retry sooner when the first viable sparse reference arrives.
+        // Keep the feature overlay running even before 20 anchors exist.
+        val interval = when {
+            !mapAligned -> 0.4
+            referenceCount == 0 && lm.size >= 60 -> 0.25
+            else -> 1.0
+        }
+        if (xfeat == null || fd.t - lastDescriptorAt < interval) return
         val permit = trackingHealth.permit(fd.t) ?: return
         lastDescriptorAt = fd.t
-        val snapshot = DescriptorFrame(fd, pose.copyOf(), lm.copyOf(), calibration.copyOf(), permit)
+        queueDescriptors(DescriptorFrame(fd, pose.copyOf(), lm.copyOf(), calibration.copyOf(), permit))
+    }
+
+    private fun queueDescriptors(snapshot: DescriptorFrame) {
         if (stagedFrames.offer(snapshot)) xfeatHandler.post {
             while (true) {
                 val next = stagedFrames.poll() ?: break
@@ -549,14 +583,21 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
                 if (active && fd.generation == generation.get()) featureOverlay.submit(
                     fd.rgba, fd.rw, fd.rh, fd.w, fd.h, detection.candidates, fd.t, featureRotation)
             }
+            val points = snapshot.depthReference?.sample(detection.candidates,
+                CameraCalibration.fromNative(snapshot.calibration)) ?: snapshot.landmarks
+            if (snapshot.depthReference != null && points.size < 60) return
             sessionGate.read {
                 if (!active || handle == 0L || fd.generation != nativeGeneration || fd.generation != generation.get()) return@read
                 trackingHealth.commit(snapshot.permit, SystemClock.elapsedRealtimeNanos() * 1e-9) {
                     // The pixels, local pose, landmarks and camera model all come
                     // from the same frame, even if VIO is already several frames ahead.
-                    Native.mapFrame(handle, fd.t, true, true, snapshot.localPose, snapshot.landmarks,
-                        snapshot.landmarks.size / 3, detection.candidates, detection.descriptorMap,
+                    val state = Native.mapFrame(handle, fd.t, true, true, snapshot.localPose, points,
+                        points.size / 3, detection.candidates, detection.descriptorMap,
                         false, snapshot.calibration)
+                    if (state[1] > referenceCount) {
+                        val source = if (snapshot.depthReference == null) "sparse" else "confirmed-depth"
+                        Log.i("livescan", "reference saved source=$source candidates=${points.size / 3} views=${state[1].toInt()}")
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -579,12 +620,20 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
         recorder?.frame(fd.t, health, if (n > 0) pose else null, d, cameraImuOffset, calibrationValues, diagnosticValues.copyOfRange(10, 70))
         val featureSamples = Native.featureSamples(handle)
         recorder?.featureSamples(fd.t, featureSamples)
+        // mapFrame transforms pose and landmarks in place. Keep the local
+        // pose for asynchronous references from this exact depth frame.
+        val localPose = pose.copyOf()
         if (n > 0 && health.poseReliable) requestDescriptors(fd, pose, landmarks.copyOf((n - 1) * 3), calibrationValues)
         val map = Native.mapFrame(handle, fd.t, health.poseReliable, n > 0, pose, landmarks,
             maxOf(0, n - 1), null, null,
             health.state == TrackingHealth.State.RESTARTING)   // a discontinuity must reacquire the saved map frame
+        referenceCount = map[1].toInt()
         val aligned = map[0] == 1.0
-        if (aligned != mapAligned) { mapAligned = aligned; mapRevision.incrementAndGet() }
+        if (aligned != mapAligned) {
+            mapAligned = aligned
+            mapRevision.incrementAndGet()
+            if (aligned) recoveryNotice = "Saved view matched. Continuing the same scan."
+        }
         val accurate = n > 0 && health.poseReliable && mapAligned
         poseTransformer?.offer(fd.t, fd.gray, fd.w, fd.h, featureSamples, calibrationValues,
             cameraImuOffset, if (accurate) pose else null)
@@ -609,7 +658,15 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
         // A recovery reference is useful for a future loss, not a prerequisite
         // for observing the first depth in this already-aligned local map.
         val permit = trackingHealth.permit(fd.t)
-        if (moved && permit != null && depth != null && depthBusy.compareAndSet(false, true)) { lastDepthAt = fd.t; lastDepthPose = pose.copyOf(); val lm = landmarks.copyOf(landmarkCount * 3); val revision = mapRevision.get(); depthHandler.post { runDepth(fd, pose.copyOf(), lm, calibration, permit, revision) } }
+        if (moved && permit != null && depth != null && depthBusy.compareAndSet(false, true)) {
+            lastDepthAt = fd.t
+            lastDepthPose = pose.copyOf()
+            val lm = landmarks.copyOf(landmarkCount * 3)
+            val revision = mapRevision.get()
+            depthHandler.post {
+                runDepth(fd, pose, lm, calibration, permit, revision, localPose, calibrationValues)
+            }
+        }
     }
 
     /** Smallest k with k * camera interval > VIO time plus margin; step down only with slack. */
@@ -656,6 +713,7 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
     private val mapRevision = AtomicLong(0)
     @Volatile private var mapAligned = true
     @Volatile private var mapNotice = ""
+    @Volatile private var referenceCount = 0
     private var lastDescriptorAt = Double.NEGATIVE_INFINITY
     private var lastRecoveryAt = Double.NEGATIVE_INFINITY
     private val depthQuality = DepthQuality()
@@ -664,7 +722,8 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
     @Volatile private var supportedDepthPixels = 0
     @Volatile private var depthEvidence: DepthEvidenceRecorder? = null
 
-    private fun runDepth(fd: FrameData, pose: FloatArray, lm: FloatArray, calibration: CameraCalibration, permit: TrackingHealth.Permit, revision: Long) {
+    private fun runDepth(fd: FrameData, pose: FloatArray, lm: FloatArray, calibration: CameraCalibration, permit: TrackingHealth.Permit, revision: Long,
+                         localPose: FloatArray, nativeCalibration: DoubleArray) {
         sessionGate.read {
         val evidenceWriter = depthEvidence
         var evidence: DepthEvidenceRecorder.Frame? = null
@@ -761,6 +820,15 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
                     "depth processing too slow; skipped this frame" else "tracking changed while depth was processing"
                 return
             }
+            // When the sparse VIO anchors suffice for depth but not a
+            // keyframe, use independently confirmed depth for descriptor
+            // locations. Use the local frame expected by Native.mapFrame.
+            if (fusion && referenceCount == 0 && xfeat != null && supportedDepthPixels >= 20) {
+                val lr = quatToRot(localPose[3], localPose[4], localPose[5], localPose[6])
+                for (j in 0..2) { lr[3*j+1] *= -1f; lr[3*j+2] *= -1f }
+                val reference = ReferenceDepth(mm, confidence, mw, mh, k, lr, localPose)
+                queueDescriptors(DescriptorFrame(fd, localPose, FloatArray(0), nativeCalibration, permit, reference))
+            }
             // Rendering and exploration are not estimator mutations. Keep their
             // map-wide work outside the health lock so VIO can process the next image.
             if (fusion) publish(Native.tsdfSurface(handle, 100_000)) else publish(rawCloud.toFloatArray())
@@ -802,7 +870,12 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
         val mapState = if (provisional) "ESTIMATING" else if (health.poseReliable && !mapAligned) "RELOCALIZING" else health.state.toString()
         explorationView.tracking = health.poseReliable && mapAligned
         val trackingText = if (provisional) "transformer motion; finding accurate saved-view pose in background" else
-            if (!mapAligned) "waiting for map alignment" else health.reason
+            when {
+                !mapAligned -> "Revisit a saved view or RESET to save and start separately"
+                health.poseReliable && landmarkCount < 8 -> "Move sideways keeping a textured object in view"
+                health.state == TrackingHealth.State.INITIALIZING -> "Step sideways with a slight turn toward visible detail"
+                else -> health.reason
+            }
         val banner = startupProgress.message(now) +
             "$mapState: $trackingText\n" +
             "tracks ${d?.tracks ?: 0} accepted ${d?.accepted ?: 0}/${d?.attempted ?: 0} sigma ${"%.2f".format(d?.positionSigma ?: 0.0)} m | fusion ${if (health.fusionAllowed && mapAligned) depthPauseReason else "PAUSED"}\n"
@@ -811,7 +884,7 @@ class LiveActivity : AppCompatActivity(), SensorEventListener {
         else "pose ${"%.2f %.2f %.2f".format(p[0], p[1], p[2])} [$poseSource]\nlandmarks $landmarkCount (in frame $landmarksUsed)   vio ${"%.0f".format(vioMsAvg)} ms (1/$vioDecimation frames)\n${depth?.name} ${depth?.backend} $depthMs ms   scale ${"%.2f".format(scaleUsed)}\n" +
             "depth attempts $depthAttempts integrated $depthFrames supported pixels $supportedDepthPixels\n" +
             "tsdf integrate ${"%.0f".format(tsdfStats[0])} ms extract ${"%.0f".format(tsdfStats[1])} ms   blocks ${tsdfStats[3].toInt()}   points ${(tsdfStats[4] / 1000).toInt()} k\n" +
-            "camera–IMU offset ${"%.1f".format(cameraImuOffset * 1000)} ms   camera frames dropped ${inputs.droppedFrames}"
+            "camera–IMU residual ${"%.1f".format(cameraImuOffset * 1000)} ms   camera frames dropped ${inputs.droppedFrames}"
         status.text = banner + details + "\n$mapNotice\n$recoveryNotice\nlogs: $recordingStatus (${recorder?.state ?: "off"}); depth evidence ${depthEvidence?.state ?: "off/quota"}"
     }
     private fun recoverIfNeeded(health: TrackingHealth.Status) {

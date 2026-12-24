@@ -39,5 +39,7 @@ inline bool initializationHasParallax(const std::shared_ptr<ov_core::FeatureData
     medianPixels=0;
     if(distances.size()<24) return false;
     std::sort(distances.begin(),distances.end()); medianPixels=distances[distances.size()/2];
-    return medianPixels>=1.5;
+    // At 960 px width, small rotation residuals and rolling shutter alone
+    // can produce a few pixels of apparent motion. Require a clear baseline.
+    return medianPixels>=8.0;
 }

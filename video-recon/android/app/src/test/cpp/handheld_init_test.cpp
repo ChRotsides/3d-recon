@@ -86,6 +86,9 @@ int main(int argc,char **argv) {
             cv::warpAffine(texture,frame,cv::getRotationMatrix2D({480,270},.5*t,1.),texture.size());
             assert(!rotating.update(t,frame));
         }
+        // An obscured frame supplies no hold evidence, even after a long hold.
+        assert(!held.update(4.2,flat));
+        assert(!held.update(4.3,texture));
         assert(!held.update(5.,texture));
     }
     { // Enough immediate tracks, but only 12 retain an ID for the entire

@@ -12,7 +12,8 @@
 class StillImageCheck {
     cv::Mat anchor;
     std::vector<cv::Point2f> corners;
-    double began = -1, last = -1, retryAt = -1;
+    double began = -1, last = -1, retryAt = -1, lastGood = -1;
+    int goodFrames = 0, compared = 0;
 
     bool compare(const cv::Mat &gray) {
         std::vector<cv::Point2f> tracked;
@@ -61,27 +62,35 @@ public:
             corners.clear();
             lastClose=lastTight=lastRegions=0;
             std::vector<cv::Point2f> points;
-            // Rank a wider set in dim scenes. Only the strongest 64 can
+            // Rank a wider set in dim scenes. Only the strongest 48 can
             // vote, and every failed match counts against the hold.
             cv::goodFeaturesToTrack(filtered,points,256,.0005,9);
             std::array<int,9> budget{};
             for(const auto &p:points) {
                 const int cell=int(3*p.y/gray.rows)*3+int(3*p.x/gray.cols);
                 if (budget[cell]++ < 16) corners.push_back(p);
-                if (corners.size()==64) break;
+                if (corners.size()==48) break;
             }
             if (corners.size()>=32) {
                 anchor=filtered;
-                began=t;
+                began=lastGood=t;
+                goodFrames=compared=0;
                 retryAt=t;
             }
             return false;
         }
+        ++compared;
         if (!compare(filtered)) {
-            anchor.release();
-            retryAt=t+.20;
+            // A noisy image has no vote. Brief dropouts may keep the SAME
+            // reference for the next comparison but never certify rest.
+            if (t-lastGood>.20 || lastClose*2<int(corners.size())) {
+                anchor.release();
+                retryAt=t+.20;
+            }
             return false;
         }
-        return t-began>=1.5;
+        lastGood=t;
+        ++goodFrames;
+        return t-began>=1.5 && goodFrames>=8 && goodFrames*4>=compared*3;
     }
 };

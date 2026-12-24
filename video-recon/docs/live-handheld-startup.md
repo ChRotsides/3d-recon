@@ -44,10 +44,15 @@ window. The spatial trend was often unavailable. A failed rest check let
 position uncertainty grow until Live Scan restarted.
 
 `StillImageCheck` compares the same image patches to a fixed frame for
-at least 1.5 seconds. At least 32 must agree in at least four regions.
+at least 1.5 seconds. It keeps up to 48 strong corners. At least 32 must
+agree across at least four regions.
 Half of all patches must be within 0.35 pixels and three quarters within
 0.65 pixels at 960 px width. Dropped matches count against the fractions.
-Discontinuities invalidate the comparison. The check can substitute for
+A failed comparison never certifies rest. A brief dropout of up to 200 ms
+can preserve the fixed image if half the patches still agree. A valid hold
+requires at least eight successful comparisons, including the current one,
+and a success rate of at least 75%. Gaps invalidate the comparison.
+The check can substitute for
 missing trend or coverage evidence only with low measured displacement and stricter
 inertial limits. A finite opposing trend, image excursion or failed IMU
 check still prevents the correction. The existing EKF measurement and
@@ -71,7 +76,7 @@ Omit the skew option for legacy timestamps.
 | Recording | First initialized frame (s) | Accepted updates | Peak position sigma (m) | Peak speed (m/s) |
 | --- | ---: | ---: | ---: | ---: |
 | A, previous | 2.63 | 12,647 | 0.110 | 0.586 |
-| A, updated | 2.63 | 12,208 | 0.108 | 0.592 |
+| A, updated | 2.63 | 12,123 | 0.108 | 0.596 |
 | B, previous | 2.70 | 1,576 | 1.744 | 3.197 |
 | B, timing only | 3.00 | 847 | 1.222 | 4.554 |
 | B, updated | 8.63 | 5,458 | 0.078 | 0.581 |

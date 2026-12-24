@@ -9,6 +9,9 @@
 #include "state/State.h"
 #include "FeatureDiagnostics.h"
 #include "ScaledPolynomial.h"
+#include "InitializationParallax.h"
+#include "StillImageCheck.h"
+#include "StationaryDiagnostics.h"
 #include <opencv2/imgproc.hpp>
 #include <Eigen/Geometry>
 #include <chrono>
@@ -43,6 +46,71 @@ int main(int argc,char **argv) {
       for(int i=0;i<6;++i) {assert(std::abs(solver.eigenvalues()[i].imag())<1e-8);roots.push_back(solver.eigenvalues()[i].real()*poly.scale);}
       std::sort(roots.begin(),roots.end());
       for(int i=0;i<6;++i) assert(std::abs(roots[i]-1000*i)<1e-3);
+    }
+    { // 24 tracks, known identity rotation, 600 px normalized focal.
+        ov_init::InertialInitializerOptions options;
+        auto camera=std::make_shared<ov_core::CamRadtan>(640,480);
+        Eigen::VectorXd k(8); k<<400,400,320,240,0,0,0,0; camera->set_value(k);
+        options.camera_intrinsics[0]=camera;
+        Eigen::VectorXd ext(7); ext<<0,0,0,1,0,0,0; options.camera_extrinsics[0]=ext;
+        std::map<double,std::shared_ptr<ov_type::PoseJPL>> poses;
+        for(double t:{0.,1.}) poses[t]=std::make_shared<ov_type::PoseJPL>();
+        for(float dx:{2.f,9.f}) {
+            auto db=std::make_shared<ov_core::FeatureDatabase>();
+            for(int i=0;i<24;++i) {
+                db->update_feature(i,0.,0,320,240,0,0);
+                db->update_feature(i,1.,0,320+dx*2/3,240,dx/600,0);
+            }
+            double median=0;
+            assert(initializationHasParallax(db,poses,options,median)==(dx>8));
+            assert(std::abs(median-dx)<.001);
+        }
+    }
+    { // Stable patches remain available when KLT IDs expire. A uniform
+      // image, a camera gap, or creeping translation invalidates the hold.
+        cv::setNumThreads(1);
+        cv::Mat texture(540,960,CV_8UC1), flat=cv::Mat::zeros(540,960,CV_8UC1);
+        cv::RNG rng(221); rng.fill(texture,cv::RNG::UNIFORM,0,255);
+        cv::GaussianBlur(texture,texture,{5,5},1);
+        StillImageCheck held, blank, moving, rotating;
+        for(int i=0;i<42;++i) {
+            double t=i*.1;
+            cv::Mat frame=texture.clone(),noise(frame.size(),CV_8SC1);
+            rng.fill(noise,cv::RNG::NORMAL,0,2);
+            cv::add(frame,noise,frame,cv::noArray(),CV_8UC1);
+            assert(held.update(t,frame)==(t>=1.5));
+            assert(!blank.update(t,flat));
+            cv::Mat shift=(cv::Mat_<double>(2,3)<<1,0,t,0,1,0);
+            cv::warpAffine(texture,frame,shift,texture.size());
+            assert(!moving.update(t,frame));
+            cv::warpAffine(texture,frame,cv::getRotationMatrix2D({480,270},.5*t,1.),texture.size());
+            assert(!rotating.update(t,frame));
+        }
+        assert(!held.update(5.,texture));
+    }
+    { // Enough immediate tracks, but only 12 retain an ID for the entire
+      // window. A fixed image is frame-specific and cannot override motion.
+        for(int scenario=0;scenario<3;++scenario) {
+            StationaryDetector detector;
+            live_diagnostics::detector=&detector;
+            for(int i=1;i<=600;++i) {
+                const double t=i*.005;
+                detector.imu(t,{scenario==1?.02:0.,0.,0.},{0.,9.81,0.});
+                if(i%10) continue;
+                std::vector<StationaryDetector::Point> points;
+                for(size_t j=0;j<90;++j) {
+                    const size_t id=j<12?j:j+100*(i/100);
+                    points.push_back({id,50.+90*(j%10)+(scenario==2?3*t:0.),30.+55*(j/10)});
+                }
+                detector.image(t,points,960,540);
+            }
+            live_diagnostics::fixedImageTime=2.95;
+            assert(!live_diagnostics::stationaryEvidence(3.,3.));
+            live_diagnostics::fixedImageTime=3.;
+            assert(live_diagnostics::stationaryEvidence(3.,3.)==(scenario==0));
+            live_diagnostics::fixedImageTime=NAN;
+            live_diagnostics::detector=nullptr;
+        }
     }
     ov_core::Printer::setPrintLevel("DEBUG");
     for(int scenario=0;scenario<6;++scenario) {

@@ -17,16 +17,40 @@ sys.path.insert(0, str(ROOT))
 from videorecon.recording import Recording, video_frame_pts_ns, match_video_to_capture_results
 
 
+def centre_times(timestamps, frames_csv, skew_ns):
+    """Apply Live Scan's exposure midpoint to exact capture-result matches."""
+    if not 0 <= skew_ns <= 100_000_000:
+        raise ValueError("Rolling shutter skew must be in [0, 100000000] ns")
+    captures = np.loadtxt(frames_csv, delimiter=",", skiprows=1, usecols=(1, 2),
+                          dtype=np.int64, ndmin=2)
+    exposures = dict(captures)
+    out = []
+    correction = 0
+    for start in timestamps:
+        exposure = exposures.get(start, 0)
+        if 0 < exposure <= 100_000_000:
+            correction = (exposure + skew_ns) // 2
+        out.append(start + correction)
+    return np.asarray(out, dtype=np.int64)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--max-frames", type=int, default=0)
+    parser.add_argument("--rolling-skew-ns", type=int,
+                        help="Use centre exposure times with this assumed sensor readout skew. "
+                             "Old recordings omit skew. Default uses original timestamps.")
     args = parser.parse_args()
     rec = Recording.load(args.recording)
     timing = match_video_to_capture_results(video_frame_pts_ns(rec.video_path), rec.frames[:, 1])
     if timing.matched_fraction < .99:
         raise ValueError("Camera timestamp matching below 99%; cannot trust this replay")
+    timestamps = timing.timestamps_ns
+    if args.rolling_skew_ns is not None:
+        timestamps = centre_times(timestamps, args.recording / "frames.csv", args.rolling_skew_ns)
+        print(f"Exposure centres with assumed readout skew {args.rolling_skew_ns} ns", flush=True)
     ta, accel = rec.imu["acc"]
     tg, gyro = rec.imu["gyr"]
     print(f"Video/capture matching {timing.matched_fraction:.2%}; "
@@ -48,12 +72,16 @@ def main():
             stdin=subprocess.PIPE, stdout=log, stderr=log, env=env)
         try:
             imu_index = 0
-            for frame, ns in enumerate(timing.timestamps_ns):
+            previous_ns = -1
+            for frame, ns in enumerate(timestamps):
                 if args.max_frames and frame >= args.max_frames:
                     break
                 ok, image = cap.read()
                 if not ok:
                     raise ValueError(f"Video ended before timestamp {frame}")
+                if args.rolling_skew_ns is not None and ns <= previous_ns:
+                    continue
+                previous_ns = ns
                 # Supply interpolation endpoints ahead of the camera, as the live
                 # queue does. This is offline replay, not a latency benchmark.
                 while imu_index < len(ta) and ta[imu_index] <= ns + 100_000_000:

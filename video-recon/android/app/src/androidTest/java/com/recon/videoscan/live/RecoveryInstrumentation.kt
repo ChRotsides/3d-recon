@@ -80,7 +80,8 @@ class RecoveryInstrumentation : Instrumentation() {
             var host: Activity? = null
             val result = try {
                 host = startActivitySync(Intent(targetContext,DepthBenchmarkActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                DepthEvidenceReplay.run(targetContext, directory, launchArguments?.getString("depth_replay_model"))
+                DepthEvidenceReplay.run(targetContext, directory, launchArguments?.getString("depth_replay_model"),
+                    launchArguments?.getString("depth_references") == "1")
             }
                 catch (e: Throwable) { "FAIL: ${e.stackTraceToString()}" }
             finally { host?.let { runOnMainSync { it.finish() } } }

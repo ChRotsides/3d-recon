@@ -43,3 +43,8 @@ class CloudSegmentStore(private val root: File, private val quotaBytes: Long = 5
         }
     }
 }
+
+/** Only a saved view can reconnect a confirmed surface to a new VIO origin.
+ * A provisional-only TSDF is cleared by Native.retainMap. */
+internal fun shouldRetainMap(references: Int, surfacePoints: Int, rawPoints: Int): Boolean =
+    references > 0 || (surfacePoints == 0 && rawPoints == 0)

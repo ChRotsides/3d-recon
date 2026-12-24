@@ -9,13 +9,12 @@ also create vertical boundaries; these are observed surfaces, not an architectur
 floor-plan classification. The initial grid is 10 cm; it coarsens uniformly above
 60,000 discovered cells. Pose and explored space share the persistent map frame.
 
-An estimator restart with neither geometry nor saved references now starts an
-empty aligned frame, allowing the first pose/reference to form. Existing geometry
-or references still require relocalization. This fixes the empty-map deadlock in
-which the UI said TRACKING but pose publication and first depth were blocked.
-RELOCALIZING now appears when local tracking succeeds but map alignment is pending.
-The on-phone JNI regression checks both empty restart and geometry retention;
-69 JVM tests pass including exploration boundaries and wall-support checks.
+After a tracker restart, an empty map with no saved view starts aligned.
+If there is a confirmed cloud but no saved view, Live Scan saves the cloud
+as an independent PLY segment before starting fresh. A failed save keeps the
+old map and reports the error. This prevents a wait for a match that could
+never succeed. The lower-level native map transfer still preserves confirmed
+geometry and blocks fusion until alignment has been verified.
 
 Brief tracking-quality dips pause fusion without invalidating the existing rigid
 map transform. Healthy tracking in the same estimator resumes pose publication
@@ -26,14 +25,20 @@ regression now checks brief-dip continuity and true-discontinuity rejection.
 The camera overlay displays at most 180 ranked dots; this only reduces visual
 clutter and does not remove measurements from the tracker.
 
-Automatic recovery retains the current native TSDF and up to 32 feature keyframes.
-The local OpenVINS estimator can restart after a three-second health failure, at
-most once per 15 seconds. The existing cloud stays visible and fusion pauses.
-Return to a saved view and translate sideways at least 15 cm to check alignment
-and scale. Explicit RESET still saves the old cloud and starts an independent map.
+When at least one reference exists, automatic recovery retains the native
+TSDF and up to 32 keyframes. The local estimator can restart after three
+seconds of persistent tracking failure. The cloud stays visible with fusion
+paused. Revisit a saved view and translate sideways by more than 15 cm to
+check alignment and scale. RESET saves the old cloud and starts a separate map.
 
-XFeat descriptors are requested at 1 Hz during normal tracking and up to 2.5 Hz
-during recovery, within the existing adaptive inference budget. A keyframe needs
+Live Scan requests XFeat descriptors at 1 Hz during normal tracking and up
+to 2.5 Hz during recovery. Until the first reference is saved, a frame with
+at least 20 sparse anchors can retry after 250 ms. As a fallback, Live Scan
+associates ranked XFeat pixels with confirmed depth from the same frame.
+It undistorts each detector ray with the captured calibration, checks the
+four adjacent depth samples and keeps one match per 16 by 10 grid cell.
+These points only support matching. They never enter the estimator or a
+future depth scale fit. Both paths use the same bounded worker and require
 20 descriptor-to-landmark associations across six ray-grid cells. Matching uses
 mutual nearest neighbours, a ratio test, PnP RANSAC, and reprojection checks.
 Three consistent matches spanning at least 0.4 seconds, plus a translated baseline,

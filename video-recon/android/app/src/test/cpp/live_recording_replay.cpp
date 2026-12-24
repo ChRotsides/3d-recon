@@ -6,6 +6,7 @@
 #include "state/StateHelper.h"
 #include "FeatureDiagnostics.h"
 #include "StationaryDiagnostics.h"
+#include "StillImageCheck.h"
 #include "utils/print.h"
 #include <fstream>
 #include <sstream>
@@ -22,6 +23,7 @@ int main(int argc, char** argv) {
     params.use_multi_threading_subs=false;
     params.try_zupt=true; params.zupt_only_at_beginning=false;
     ov_msckf::VioManager manager(params);
+    StillImageCheck stillImage;
     StationaryDetector detector; live_diagnostics::detector=&detector;
     cv::setNumThreads(1); cv::setRNGSeed(91);
     std::ofstream out(argv[2]); if(!out) return 2;
@@ -41,7 +43,10 @@ int main(int argc, char** argv) {
             ov_core::CameraData data; data.timestamp=t; data.sensor_ids={0}; data.images={gray};
             data.masks={cv::Mat::zeros(h,w,CV_8UC1)};
             live_diagnostics::current={}; live_diagnostics::current.previousCameraTime=previous;previous=t;
-            const auto start=std::chrono::steady_clock::now(); manager.feed_measurement_camera(data);
+            const auto start=std::chrono::steady_clock::now();
+            live_diagnostics::fixedImageTime = stillImage.update(t, gray) ? t : NAN;
+            manager.feed_measurement_camera(data);
+            live_diagnostics::fixedImageTime = NAN;
             const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             auto state=manager.get_state(); const auto& d=live_diagnostics::current;
             double sigma=NAN;
